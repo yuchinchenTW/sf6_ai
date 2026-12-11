@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+mai_training.sqlite3-journal
+mai_training.sqlite3-wal
+mai_training.sqlite3-shm
