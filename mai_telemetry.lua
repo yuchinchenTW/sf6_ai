@@ -15,6 +15,54 @@ local saw_ko = false
 local tick = 0
 local previous_status
 local filename = "mai_telemetry.json"
+local recording, capture_file, capture_name = false, nil, nil
+local capture_count, f9_down = 0, false
+local capture_message = "F9: record training or replay playback"
+
+local function stop_capture()
+    recording = false
+    if capture_file then
+        local ok, err = capture_file:close()
+        capture_file = nil
+        capture_message = ok and string.format("Saved %d samples: %s", capture_count, capture_name)
+                             or ("Closing capture failed: " .. tostring(err))
+    else
+        capture_message = "Stopped without battle samples"
+    end
+end
+
+local function toggle_capture()
+    if recording then
+        stop_capture()
+    else
+        recording, capture_count, capture_name = true, 0, nil
+        capture_message = "Armed: waiting for training or replay playback"
+    end
+end
+
+local function append_capture(mode, pause_bits, players)
+    if not capture_file then
+        capture_name = string.format("mai_match_%s_%d.jsonl", os.date("%Y%m%d_%H%M%S"), tick)
+        capture_file = assert(io.open(capture_name, "a"))
+    end
+    local line = json.dump_string({version=1, session=session, frame=tick, mode=mode,
+        pause_bits=pause_bits, p1=players[1], p2=players[2]}, -1)
+    assert(line and line ~= "", "Could not serialize match sample")
+    assert(capture_file:write(line, "\n"))
+    capture_count = capture_count + 1
+    if capture_count == 1 or capture_count % 60 == 0 then
+        assert(capture_file:flush())
+        capture_message = string.format("Recording %s (mode %d, %d samples)", capture_name, mode, capture_count)
+    end
+end
+
+re.on_draw_ui(function()
+    if imgui.button(recording and "Stop Mai match capture (F9)" or "Start Mai match capture (F9)") then
+        toggle_capture()
+    end
+    imgui.text(capture_message)
+end)
+re.on_script_reset(stop_capture)
 
 local mediator = sdk.find_type_definition("app.FBattleMediator")
 local function roster(obj)
@@ -77,12 +125,14 @@ end
 
 local function snapshot()
     local mode = game_mode()
-    if mode ~= 2 and mode ~= 3 and mode ~= 4 then
+    local offline = mode == 2 or mode == 3 or mode == 4
+    local capture = recording and (mode == 2 or mode == 24)
+    if not offline and not capture then
         return {status = "outside_training", mode = mode or -1, version = 3}
     end
     local pause = sdk.get_managed_singleton("app.PauseManager")
     local bits = pause and pause:get_field("_CurrentPauseTypeBit")
-    if bits ~= 64 and bits ~= 2112 then return {status = "paused", bits = bits or -1, mode = mode} end
+    if offline and bits ~= 64 and bits ~= 2112 then return {status = "paused", bits = bits or -1, mode = mode} end
 
     if not player_field then
         local battle = sdk.find_type_definition("gBattle")
@@ -98,11 +148,6 @@ local function snapshot()
     local teams = team_field and team_field:get_data(nil)
     if not teams or not teams.mcTeam then return {status = "waiting_players"} end
     local f = {fighter(a, teams.mcTeam[0], 0), fighter(b, teams.mcTeam[1], 1)}
-    if saw_ko and f[1].hp == 1 and f[2].hp == 1 then
-        round_serial = round_serial + 1
-        saw_ko = false
-    end
-    if f[1].life == 0 or f[2].life == 0 then saw_ko = true end
     for i = 1, 2 do
         local ok_input, bits = pcall(player_input, i - 1)
         if ok_input then f[i].input_bits = bits end
@@ -112,6 +157,22 @@ local function snapshot()
             local ok_trade, trade = pcall(function() return slots[i - 1]:get_field("trade_dm_flag") end)
             if ok_trade then f[i].perfect_contact = tostring(trade) == "true" end
         end
+    end
+    if capture then
+        local ok, err = pcall(append_capture, mode, bits, f)
+        if not ok then
+            stop_capture()
+            capture_message = "Match capture failed: " .. tostring(err)
+            log.error(capture_message)
+        end
+    end
+    if not offline then return {status = "outside_training", mode = mode, version = 3} end
+    if saw_ko and f[1].hp == 1 and f[2].hp == 1 then
+        round_serial = round_serial + 1
+        saw_ko = false
+    end
+    if f[1].life == 0 or f[2].life == 0 then saw_ko = true end
+    for i = 1, 2 do
         if previous_hp[i] then lost[i] = lost[i] + math.max(0, previous_hp[i] - f[i].life) end
         previous_hp[i], f[i].lost = f[i].life, lost[i]
         local guard = f[i].damage_type == 30 and f[i].stop > 0
@@ -129,6 +190,9 @@ end
 
 re.on_frame(function()
     tick = tick + 1
+    local pressed = reframework:is_key_down(0x78)
+    if pressed and not f9_down then toggle_capture() end
+    f9_down = pressed
     local ok, data = pcall(snapshot)
     if not ok then data = {status = "api_error", detail = tostring(data)} end
     if data.status == "ready" or data.status ~= previous_status or tick % 30 == 0 then

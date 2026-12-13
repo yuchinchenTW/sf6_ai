@@ -13,7 +13,7 @@ git lfs pull
 
 ### 換對手後沿用的對策
 
-舞的按鍵、取消路線、招架和 DI 判斷在 P1、P2 共用。離線檔案 `sf6_normals.json` 收錄 31 位角色共 293 招能從指令唯一對上動作 ID、並有明確起手、單段有效時間、格擋幀差、段位及距離的通常技。連打派生、蓄力、多段、架式及有歧義的招式仍需專用對策或該對手的觀測樣本。檔案保留數值、篩選招式並連結動作編號，採 CC BY-SA 4.0 授權。[SuperCombo Wiki 原始幀表](https://wiki.supercombo.gg/w/Street_Fighter_6) · [SF6 Sensei 結構化幀表與授權](https://github.com/RyoSogawa/sf6-sensei/blob/main/NOTICE) · [SF6 Training Tools 動作對照](https://github.com/Wael3rd/SF6_Tools/tree/main/reframework/data/TrainingComboTrials_data/command_display) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+舞的按鍵、取消路線、招架和 DI 判斷在 P1、P2 共用。離線檔案 `sf6_normals.json` 收錄 31 位角色共 300 招能從指令唯一對上動作 ID、並有明確起手、單段有效時間、格擋幀差、段位及距離的通常技。連打派生、蓄力、多段、架式及有歧義的招式仍需專用對策或該對手的觀測樣本。檔案保留數值、篩選招式並連結動作編號，採 CC BY-SA 4.0 授權。[SuperCombo Wiki 原始幀表](https://wiki.supercombo.gg/w/Street_Fighter_6) · [SF6 Sensei 結構化幀表與授權](https://github.com/RyoSogawa/sf6-sensei/blob/main/NOTICE) · [SF6 Training Tools 動作對照](https://github.com/Wael3rd/SF6_Tools/tree/main/reframework/data/TrainingComboTrials_data/command_display) · [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 
 | 機制 | 對戰中的判斷 | 訓練器如何使用或驗證 |
 | --- | --- | --- |
@@ -28,6 +28,8 @@ git lfs pull
 普通投用 H 拆投。對 A.K.I. 的蛇行，舞會等到辨識出指令投 Entrapment 的起手才按 W 原地跳，避開後依剩餘硬直和距離決定是否追打。統計區分已輸入、確認拆投，以及在指令投有效期間跳起並確認對手抓空。舞在普通投射程內可抓正在招架的 A.K.I.，也可在自己的通常技被擋後，等對手格擋硬直和投技無敵結束再抓。靠牆時優先後摔換邊。[A.K.I. 招式表](https://shoryu.site/character/aki) · [舞的普通投](https://shoryu.site/character/mai)
 
 在 Fighting Ground 的離線訓練場、本機雙人或 CPU 對戰使用現代操作不知火舞。預設透過 REFramework 讀取雙方角色、動作 ID、位置、體力、鬥氣與 SA 槽。舞會比較同一角色、同一動作與距離下，不同回應打出的 HP 和自己吃的傷害。
+
+在離線訓練場或播放重播時，可按 **F9** 開始錄製，再按 **F9** 結束。REFramework 面板會顯示錄製狀態、樣本數及檔名。每次錄製會在遊戲的 `reframework/data/` 下建立 `mai_match_日期_時間_影格.jsonl`，每行包含發佈影格、模式及雙方的動作、指令、血量、位置、鬥氣、SA 等原始觀測。模式 2 代表離線訓練，24 代表重播。F8 啟動現有的離線 AI。SF6 版 REFramework 會在自訂房實戰期間停用 Lua，自訂房錄製可使用賽後可播放的重播。[REFramework 對戰模式判定](https://github.com/praydog/REFramework/blob/master/shared/sdk/SF6Utility.cpp)
 
 **P1 是 CPU、P2 是舞**時，在本機對戰選邊畫面把鍵盤分配到 P2，P2 選現代舞，P1 設為 CPU。雙擊 `start_mai_p2.cmd`，進入對戰後按 **F8**。啟動另一席位前先以 **F10** 結束已開啟的訓練器。兩個席位沿用相同鍵位與學習紀錄。更新遊戲端腳本後，已開著的 SF6 需要在 REFramework 的 ScriptRunner 按一次 **Reset Scripts** 或重開遊戲。
 
@@ -71,6 +73,14 @@ OD 龍炎舞確認命中且有足夠的輸入幀時，舞會提前輸入手動 S
 比較選項時，承受相同比例的傷害扣分為打出傷害得分的三倍，任何吃傷另扣分。模型也考慮花掉的資源、格擋與完整無傷勝場。連續監看到上一回合 KO、新回合雙方滿血、之後對手 KO，才會評估該本機回合是否無傷獲勝。中途加入、暫停或訓練假人重置的紀錄可供逐招學習。
 
 執行 `python mai_trainer.py stats` 可看累積打出／吃傷 HP、完整回合與無傷勝場，並比較常見對手招式下各回應的樣本數和平均傷害。加上 `--fighter 1 --move 600` 可用實際角色和動作 ID 篩選。新模式會參考舊版 `mai_policy.json` 的出招偏好；後續逐招紀錄直接存入 SQLite。
+
+現代舞在訓練場確認地面起手命中後，會優先練當下可用、嘗試次數最少的連段。在本機對戰，程式會按起手、距離、牆邊位置、焰庫存、鬥氣及 SA 比較實測追加傷害。掉連記為零追加；KO 截短或偵測到回血的樣本只計練習次數。不同對手共用這些連段經驗。執行 `stats` 可看各路線的嘗試次數、追加成功次數和平均追加 HP。
+
+可練路線包括蹲中腳綠衝接後重、牆邊綠衝接星孔雀、輔助中接蹲輕再取消輕忍蜂，以及依資源選用的龍炎舞與 SA 收尾。兩份參考攻略列出了各路線對命中狀態和位置的要求。[現代舞連段筆記](https://note.com/emesirna/n/n2c8e7704f15b) · [舞的連段與版本差異](https://sf6-genten.com/character/mai/category/combo)
+
+要測木樁輸出，進離線訓練場、讓對手站立，執行 `start_mai.cmd --combo-drill 90` 再切回遊戲，可用 F8 或 F10 提早結束。舞會接近木樁，輪流以輔助重、輔助中和蹲中起手。要單測 CA，將舞的體力調到四分之一以下，SA 設三格；測普通 SA3 時將舞的體力調回四分之一以上。測完的交手會進入同一份 SQLite。`stats` 會按遊戲實際命中的 SA1、SA2、SA3、CA 或全程未使用 SA 列出最高單套與交手編號。
+
+高傷害練習涵蓋單次或兩次綠衝取消、近身重攻擊確反接蓄力 OD 扇、OD 忍蜂浮空接跳中等起手，再依站位與資源練不同收尾。攻略的數字用來比較實測差距，資料庫只登錄遊戲打出來的傷害。[現代舞分起手連段表](https://note.com/dos236236/n/n6836b670b117) · [普通 SA3 和 CA 同路線比較](https://tomoyuki65.com/modern-mai-combos-for-beginners-in-sf6)
 
 | 動作 | 現代鍵位 |
 | --- | --- |

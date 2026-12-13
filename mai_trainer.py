@@ -249,6 +249,8 @@ class MemoryFeed:
     def __init__(self, game_dir, seat=1):
         self.path = game_dir / "reframework/data/mai_telemetry.json"
         self.seat = seat
+        self.last_publication = None
+        self.skipped_frames = None
 
     def snapshot(self):
         for attempt in range(3):
@@ -301,6 +303,14 @@ class MemoryFeed:
             data["hp1"], data["hp2"] = data["p1"]["hp"], data["p2"]["hp"]
         data["mai_seat"] = self.seat
         data["read_lag_frames"] = max(0,int(age*60))
+        publication=(data["session"],data["round"],data["frame"])
+        if publication!=self.last_publication:
+            last=self.last_publication
+            self.skipped_frames=(publication[2]-last[2]-1 if last and last[:2]==publication[:2]
+                                 and last[2]<publication[2] else None)
+            self.last_publication=publication
+        if data["p2"]["id"]==combat.ZANGIEF_ID:
+            data["skipped_feed_frames"]=self.skipped_frames
         return data
 
 
@@ -409,11 +419,11 @@ def train_combat(profile, hotkeys, feed):
                     keys.set()
                     time.sleep(0.015)
                     continue
-                if combat.gap(s)<.001 and not combat.throw_window(s):
+                if combat.gap(s)<.001 and not combat.throw_response(s):
                     keys.set(combat.recovery_guard(s) if s.get("overlap_forward") else ())
                     time.sleep(.006)
                     continue
-                if combat.locked(s) and not combat.throw_window(s) and not combat.impact_response(s):
+                if combat.locked(s) and not combat.throw_response(s) and not combat.impact_response(s):
                     keys.set(combat.recovery_guard(s))
                     time.sleep(0.008)
                     continue
@@ -431,11 +441,14 @@ def train_combat(profile, hotkeys, feed):
                         time.sleep(.003)
                         s = feed.snapshot()
                         book.observe(s)
+                        moving = (0<s["p2"]["move"]<17 or
+                                  s["p2"]["id"]==combat.JP_ID and s["p2"]["move"]==17)
                         if (book.round_id!=watch_round or combat.forward(s)!=watch_side
-                                or not 0<s["p2"]["move"]<17 or s.get("pending_input")
+                                or not moving or s.get("pending_input")
                                 or s.get("rush_path") or combat.locked(s)):
                             break
-                    if book.round_id!=watch_round or combat.forward(s)!=watch_side or combat.locked(s):
+                    if (book.round_id!=watch_round or combat.forward(s)!=watch_side
+                            or combat.locked(s) and not combat.throw_response(s)):
                         keys.set(combat.recovery_guard(s) if book.round_id else ())
                         continue
                     phase,move = book.context(s)
@@ -449,27 +462,45 @@ def train_combat(profile, hotkeys, feed):
                 route = None
                 def note(sample, final=False):
                     a,b = sample["p1"],sample["p2"]
+                    jamie_di=b["id"]==combat.JAMIE_ID and b["move"]==combat.impact_start_motion(b["id"])
                     event = [sample["frame"],a["move"],b["move"],a["drive"],a["sa"],
                              a["life"],b["life"],a["blocks"],b["blocks"],a["combo"],a.get("flames")]
                     if action=="jump_grab":
                         event.extend((a["y"],b.get("move_frame",-1)))
+                        if b["id"]==combat.ZANGIEF_ID:
+                            event.extend(("up" in keys.held,sample.get("skipped_feed_frames"),sample.get("read_lag_frames")))
                     elif (route is not None or action in combat.FAN_ACTIONS or sample.get("rush_path")
-                          or b["move"]>=600 and 0<=b.get("move_frame",-1)<=12):
+                          or b["move"]>=600 and 0<=b.get("move_frame",-1)<=12
+                          or jamie_di and 13<=b.get("move_frame",-1)<=25
+                          or b["id"]==combat.BLANKA_ID and b["move"]==873
+                          or b["id"]==combat.JP_ID and b["move"]==958 and 13<=b.get("move_frame",-1)<=23):
                         event.append({"gap":round(combat.gap(sample),3),"target_y":round(b["y"],3),
                                       "target_stun":b.get("hitstun",0),"mai_frame":a.get("move_frame"),
                                       "target_frame":b.get("move_frame"),"target_input":b.get("input_bits"),
                                       "mai_blockstun":a.get("blockstun",0),"mai_hitstun":a.get("hitstun",0),
                                       "rush_path":sample.get("rush_path"),"rush_closing":sample.get("rush_closing",0),
                                       "keys":sorted(keys.held)})
+                        if jamie_di:
+                            event[-1].update(mai_stop=a.get("stop"),target_stop=b.get("stop"),
+                                             target_throw_invuln=b.get("throw_invuln"),target_full_invuln=b.get("full_invuln"))
                     if not events or event[1:] != events[-1][1:] or (final and event[0]!=events[-1][0]):
                         events.append(event)
                 if action in combat.ASSIST_START or action=="intercept" or action in combat.RUSH_OPENERS:
-                    route = combat.AssistRoute(action,s,phase,rush_damage=book.rush_damage)
+                    route = combat.AssistRoute(action,s,phase,rush_damage=book.rush_damage,recipe_picker=book.pick_recipe)
                 note(s)
                 walk_throw = combat.WalkThrow(s) if action == "walk_throw" else None
                 fan_cast = combat.FanCast(action) if action in combat.FAN_ACTIONS else None
-                steps = iter(()) if route or walk_throw or fan_cast else iter(combat.inputs(action,toward))
-                contact_sample = None
+                steps = iter(()) if route or walk_throw or fan_cast else iter(combat.inputs(action,toward,s))
+                immediate = (action=="timed_parry" and (s["p2"]["id"],s["p2"]["move"])==(combat.BLANKA_ID,873)
+                             or s["p2"]["id"]==combat.ZANGIEF_ID and (action in ("break_throw","jump_grab")
+                                 or s["p2"]["move"] in combat.ZANGIEF_GUARD_RANGE and action in ("guard","timed_parry"))
+                             or action=="back_throw" and s["p2"]["id"]==combat.JAMIE_ID and combat.impact_response(s)==action
+                             or action in ("guard","stand_guard","counter_di","impact_sa1","impact_sa2","impact_parry","break_throw")
+                             and s["p2"]["id"]==combat.JAMIE_ID
+                             or action in ("guard","stand_guard","timed_parry","jump_grab","impact_sa1","jump_over_di","counter_di","back_throw")
+                             and s["p2"]["id"]==combat.MARISA_ID
+                             or action=="jump_grab" and s["p2"]["id"]==combat.MANON_ID)
+                contact_sample = s if immediate else None
                 while True:
                     if hotkeys.poll() or user32.GetForegroundWindow() != hwnd:
                         raise Pause
@@ -487,6 +518,8 @@ def train_combat(profile, hotkeys, feed):
                     if action=="retreat" and combat.mai_strike_guard(s):
                         # The backdash releases back between taps. Stop before
                         # that release if a strike came into range mid-sequence.
+                        if (s["p2"]["id"],s["p2"]["move"])==(combat.MARISA_ID,615):
+                            book.last_retreat_frame=s["frame"]
                         keys.set(combat.recovery_guard(s))
                         break
                     if not started and combat.forward(s)==toward:
@@ -494,15 +527,23 @@ def train_combat(profile, hotkeys, feed):
                         check_phase = "input_check" if s.get("predicted_startup") else "startup_check"
                         escape = combat.throw_response(s)
                         if (escape!=action and (escape=="break_throw"
-                                or escape=="jump_grab" and s["p2"]["id"] in (combat.ZANGIEF_ID,combat.HONDA_ID))):
+                                or escape=="jump_grab" and s["p2"]["id"] in (combat.ZANGIEF_ID,combat.HONDA_ID,combat.JP_ID,combat.MANON_ID,combat.MARISA_ID))):
                             phase,action,move,start = "throw_defense",escape,s["p2"]["move"],s
                             route = walk_throw = fan_cast = None
-                            steps = iter(combat.inputs(action,toward))
+                            steps = iter(combat.inputs(action,toward,s))
+                            events = []
+                            note(s)
+                        elif (not escape and action in ("walk","guard","stand_guard","bait_guard","retreat","corner_advance")
+                              and (s["p2"]["id"],s["p2"]["move"])==(combat.BLANKA_ID,873)
+                              and combat.contact_parry(s)):
+                            phase,move = book.context(s)
+                            action,start = "timed_parry",s
+                            steps = iter(combat.inputs(action,toward,s))
                             events = []
                             note(s)
                         elif not escape and check and phase!="punish" and (phase,action)!=(check_phase,check) and combat.options(s,check_phase)=={check:1}:
                             phase,action,move,start = check_phase,check,s.get("predicted_startup") or s["p2"]["move"],s
-                            route = combat.AssistRoute(action,s,phase,rush_damage=book.rush_damage)
+                            route = combat.AssistRoute(action,s,phase,rush_damage=book.rush_damage,recipe_picker=book.pick_recipe)
                             walk_throw = None
                             fan_cast = None
                             events = []
@@ -521,6 +562,12 @@ def train_combat(profile, hotkeys, feed):
                         if step is None:
                             break
                         controls,frames = step
+                        if action=="corner_advance" and combat.marisa_retreat_space(s):
+                            frames=24
+                        elif action in ("walk","corner_advance") and combat.open_ground(s) and combat.gap(s)>combat.POKE_RANGE:
+                            frames=24
+                        if action=="walk" and combat.pressure_walk_window(s):
+                            frames=combat.remaining(s["p2"])-5
                         if not controls and frames >= 12:
                             controls = combat.recovery_guard(s)
                     if route is not None:
@@ -538,13 +585,20 @@ def train_combat(profile, hotkeys, feed):
                             limit = 2.5
                         if combat.gap(s) > limit or (s["p2"]["y"] > 0.15 and "throw" in controls):
                             break
-                        if action in combat.THROW_ACTIONS and not throw_input and not combat.throw_open(s):
+                        if (action in combat.THROW_ACTIONS and not throw_input and not combat.throw_open(s)
+                                and combat.impact_response(s)!=action):
+                            break
+                        if action=="tech" and "throw" in controls and not combat.delayed_tech_allowed(s):
                             break
                     if not started and action not in combat.options(s, phase):
                         break
                     if action in ("walk","corner_advance") and toward in controls and toward not in keys.held:
                         book.last_walk_press=(toward,s["frame"])
+                    if action=="retreat" and not started and s["p2"]["id"]==combat.MARISA_ID:
+                        book.last_retreat_frame=s["frame"]
                     keys.set(controls)
+                    if not started and action=="jump_grab" and s["p2"]["id"]==combat.ZANGIEF_ID:
+                        note(s)
                     if fan_cast is not None and not started and "special" in controls:
                         book.fan_request = (action,s["frame"])
                     if route is not None:
@@ -559,7 +613,10 @@ def train_combat(profile, hotkeys, feed):
                     while time.monotonic() < end:
                         if hotkeys.poll() or user32.GetForegroundWindow() != hwnd:
                             raise Pause
-                        time.sleep(min(0.006, max(0, end - time.monotonic())))
+                        # At SPD range the captured startup can last only four ticks.
+                        poll_interval=(.002 if s["p2"]["id"]==combat.ZANGIEF_ID and combat.gap(s)<=combat.SPD_BUFFER
+                                       else .006)
+                        time.sleep(min(poll_interval, max(0, end - time.monotonic())))
                         s = feed.snapshot()
                         book.observe(s)
                         note(s)
@@ -574,31 +631,68 @@ def train_combat(profile, hotkeys, feed):
                         # Buffer a short punish before closing the defensive exchange.
                         # Waiting for a second policy loop can consume the entire gap.
                         escape = combat.throw_response(s) if book.round_id==rid else None
+                        if s["p2"]["id"]==combat.MANON_ID and escape=="jump_grab" and route and route.pressed is not None:
+                            # Keep confirming a strike already sent to the game.
+                            escape=None
+                        parry = combat.contact_parry(s) if defense and book.round_id==rid else None
                         reply = (escape or combat.parry_punish(s) or ("anti_air" if combat.anti_air_window(s) else None)
+                                 or (parry if (s["p2"]["id"],s["p2"]["move"])==(combat.BLANKA_ID,873) else None)
                                  or combat.punish_action(s,s.get("recent_block",False))
                                  or combat.startup_check(s) or combat.rush_check(s)
-                                 or ("quick_punish" if combat.take_turn(s) else None)
+                                 or combat.take_turn(s)
                                  or combat.check_approach(s)
-                                 or combat.contact_parry(s)
+                                 or parry
                                  or combat.pressure_throw(s,phase)
                                  ) if defense and book.round_id==rid else (
                                      combat.startup_check(s) if walk_throw is not None and walk_throw.sent is None
                                      and book.round_id==rid else None)
                         if escape=="break_throw" or (escape=="jump_grab" and action!=escape
-                                                     and s["p2"]["id"] in (combat.ZANGIEF_ID,combat.HONDA_ID)):
+                                                     and s["p2"]["id"] in (combat.ZANGIEF_ID,combat.HONDA_ID,combat.JP_ID,combat.MANON_ID,combat.MARISA_ID)):
                             reply = escape
+                        elif (defense and not escape and s.get("zangief_approach_until",-1)>=s["frame"]
+                              and 0<s["p2"]["move"]<17):
+                            reply = "guard"
                         if (not escape and action not in ("bait_guard","guard") and book.round_id==rid
                                 and ((defense and combat.guard_saihasho(s))
-                                     or (s.get("ingrid_projectile_guard") and
+                                     or ((s.get("ingrid_projectile_guard") or s.get("dhalsim_fire_guard")
+                                          or s.get("guile_boom_guard") or s.get("akuma_fire_guard")) and
                                          (defense or fan_cast is not None or walk_throw is not None
                                           or action in combat.RUSH_OPENERS and route.pressed is None)))):
                             reply = "bait_guard"
                         stance = combat.mai_strike_guard(s)
-                        if (stance and defense and not reply
+                        enemy=s["p2"]
+                        followup_guard=(enemy["id"]==combat.DEE_JAY_ID and enemy["move"] in combat.DEE_JAY_FOLLOWUPS
+                                        or enemy["id"]==combat.ZANGIEF_ID and enemy["move"] in combat.ZANGIEF_GUARD_RANGE
+                                        or enemy["id"]==combat.JAMIE_ID and enemy["move"] in combat.JAMIE_GUARD_MOVES
+                                        or enemy["id"]==combat.MARISA_ID and enemy["move"] in combat.MARISA_GUARD_RANGE
+                                        and action!="timed_parry"
+                                        or enemy["id"]==combat.MARISA_ID and enemy["move"] in (905,958)
+                                        or (enemy["id"],enemy["move"])==(combat.MANON_ID,640)
+                                        or enemy["id"]==combat.BLANKA_ID and (enemy["move"] in (622,639,640,646)
+                                            or enemy["move"] in (602,609,611,625,873) and action not in ("timed_parry","timed_parry_low"))
+                                        or enemy["id"]==combat.CAMMY_ID and enemy["move"] in combat.CAMMY_GUARD_NORMALS
+                                        or enemy["id"]==combat.LUKE_ID and enemy["move"]==629 and s.get("rush_path"))
+                        required_guard = (stance if followup_guard or (enemy["id"],enemy["move"])==(combat.AKUMA_ID,661)
+                                          else combat.jp_projectile_guard(s))
+                        if (required_guard and book.round_id==rid and not escape
+                                and (defense or fan_cast is not None and fan_cast.sent is None
+                                     or walk_throw is not None and walk_throw.sent is None
+                                     or action in combat.RUSH_OPENERS and route and route.pressed is None)):
+                            guard_phase,_ = book.context(s)
+                            guard_choices=combat.options(s,guard_phase)
+                            if enemy["id"] in (combat.MARISA_ID,combat.JAMIE_ID,combat.ZANGIEF_ID) and guard_choices=={"timed_parry":1}:
+                                reply="timed_parry"
+                            elif guard_choices=={required_guard:1}:
+                                reply = required_guard
+                        if (book.round_id==rid and action=="stand_guard" and combat.dhalsim_air_teleport(s)):
+                            keys.set(combat.recovery_guard(s))
+                        if (stance and defense and not reply and action not in ("timed_parry","timed_parry_low","impact_parry")
                                 and not (action in ("guard","bait_guard") and stance=="guard")):
                             reply = stance
                         impact = combat.impact_response(s) if book.round_id==rid else None
-                        if impact in ("counter_di","impact_sa1","impact_sa2"):
+                        if (impact in ("counter_di","impact_sa1","impact_sa2","back_throw")
+                                or enemy["id"]==combat.JAMIE_ID and impact in ("impact_parry","jump_over_di","sa3")
+                                or impact=="jump_over_di" and enemy["id"]==combat.MARISA_ID):
                             reply = impact
                         if reply==action:
                             reply = None
@@ -613,12 +707,12 @@ def train_combat(profile, hotkeys, feed):
                                 if reply=="walk_throw":
                                     follow_throw = combat.WalkThrow(s)
                                     opener = follow_throw.step(s)
-                                elif escape or reply in ("throw","back_throw","guard","stand_guard","bait_guard","anti_air","counter_di","impact_sa1","impact_sa2","timed_parry","timed_parry_low"):
-                                    response_steps = combat.inputs(reply,toward)
+                                elif escape or reply==impact or reply in ("throw","back_throw","guard","stand_guard","bait_guard","anti_air","counter_di","impact_sa1","impact_sa2","jump_over_di","timed_parry","timed_parry_low"):
+                                    response_steps = combat.inputs(reply,toward,s)
                                     opener = response_steps[0][0]
                                     steps = iter(response_steps)
                                 else:
-                                    follow = combat.AssistRoute(reply,s,next_phase,rush_damage=book.rush_damage)
+                                    follow = combat.AssistRoute(reply,s,next_phase,rush_damage=book.rush_damage,recipe_picker=book.pick_recipe)
                                     opener = follow.step(s)
                                 if opener:
                                     keys.set(opener)
@@ -634,8 +728,22 @@ def train_combat(profile, hotkeys, feed):
                                     note(s)
                                     started,sa3_input,throw_input = True,False,"throw" in opener
                                     break
+                        if (book.round_id==rid and (stance and action=="retreat"
+                                or action in ("walk","corner_advance") and
+                                (combat.guile_retreat_watch(s) or s["p2"]["id"]==combat.GUILE_ID
+                                 and s["p2"]["move"]==621 and stance))):
+                            # Restore back during the current movement step.
+                            keys.set(combat.recovery_guard(s))
+                            interrupt = True
+                            break
                         interrupt = (book.round_id != rid or
+                                     (action=="walk" and combat.pressure_walk_window(start)
+                                      and not combat.pressure_walk_window(s)) or
+                                     (action in ("walk","corner_advance") and combat.open_ground(start)
+                                      and (not combat.open_ground(s) or combat.gap(s)<=combat.POKE_RANGE)) or
                                      (action=="stand_guard" and combat.hold_ground(s)) or
+                                     (action=="corner_advance" and combat.marisa_retreat_space(start)
+                                      and not combat.marisa_retreat_space(s)) or
                                      (action in ("bait_guard","guard") and combat.jump_warning(s)
                                       and not combat.jump_warning(start)) or
                                      (s.get("rush_path")!=start.get("rush_path")
@@ -647,12 +755,12 @@ def train_combat(profile, hotkeys, feed):
                                       and (route is None or route.confirmed is None)
                                       and action not in ("guard","stand_guard")) or
                                      (combat.forward(s) != toward and route is None) or
-                                     (combat.impact_response(s) is not None and action not in
+                                     (combat.impact_response(s) not in (None,action) and action not in
                                       ("counter_di","impact_parry","jump_over_di","sa3","impact_sa1","impact_sa2")) or
                                      (defense and combat.punish_action(s,s.get("recent_block",False))
                                       and phase != "punish") or
                                      (action == "bait_guard" and s["p2"]["move"] != start["p2"]["move"]) or
-                                     (action == "impact_parry" and s["p2"]["move"] != 855) or
+                                     (action == "impact_parry" and s["p2"]["move"] != combat.impact_start_motion(s["p2"]["id"])) or
                                      (escape and action!=escape) or
                                      (defense and action!="corner_advance" and (combat.reclaim_space(s) or combat.can_walk_under(s))) or
                                      (action=="walk" and phase in ("fan_follow","fan_hit","fan_pressure")
@@ -676,15 +784,37 @@ def train_combat(profile, hotkeys, feed):
                                      (action == "walk" and (combat.gap(s) <= combat.CLOSE or
                                       combat.forward(s) != toward or s["p2"]["move"] != start["p2"]["move"])))
                         if interrupt:
-                            if action in ("corner_advance","walk_under"):
+                            if (action in ("corner_advance","walk_under")
+                                    or book.round_id==rid and action=="stand_guard" and combat.forward(s)!=toward):
                                 keys.set(combat.recovery_guard(s))
                             break
                     if interrupt or finishing:
                         break
                 # Keep delayed damage from a throw, knockdown or committed dash
                 # with the decision that led to it. Yield immediately for a tech.
-                while (started and book.round_id == rid and combat.locked(s)
-                       and (not combat.throw_window(s) or action=="break_throw" and
+                # The animation buffer can open while hitstun still connects the opponent's next hit.
+                while (started and book.round_id == rid
+                       and (combat.locked(s) or (s["p1"].get("hitstun",0)>0 and s["p2"]["combo"]>0)
+                            # Jamie's air juggle can report zero hitstun between
+                            # hits while Mai is still in the same hurt sequence.
+                            or (s["p2"]["id"]==combat.JAMIE_ID and s["p2"]["combo"]>0
+                                and 200<=s["p1"]["move"]<300 and s["p1"]["lost"]>start["p1"]["lost"])
+                            # Between the two hits, Mai's airborne hurt motion
+                            # briefly reports zero hitstun at height .10.
+                            or ((s["p2"]["id"],s["p2"]["move"])==(combat.MANON_ID,1008)
+                                and s["p2"]["combo"]>0 and 0<=s["p2"]["move_frame"]<16
+                                and s["p1"]["move"] in (230,244,251))
+                            or route and (route.awaiting_rush_input(s) or route.awaiting_block_punish(s))
+                            or (action=="jump_grab" and s["p2"]["id"]==combat.ZANGIEF_ID
+                             and s["p2"]["move"]==start["p2"]["move"] and 32<=s["p1"]["move"]<=38
+                             and 0<=s["p2"]["move_frame"]<(25 if s["p2"]["move"]==combat.ZANGIEF_RUNNING_GRAB else 10))
+                            or (action=="jump_grab" and s["p2"]["id"]==combat.HONDA_ID
+                             and s["p2"]["move"] in combat.OICHO_START and 32<=s["p1"]["move"]<=38
+                             and 0<=s["p2"]["move_frame"]<9 and s["frame"]-start["frame"]<=12)
+                            or (action=="jump_grab" and s["p2"]["id"]==combat.MANON_ID
+                                and s["p2"]["move"] in combat.MANON_GRABS and 32<=s["p1"]["move"]<=38
+                                and 0<=s["p2"]["move_frame"]<combat.MANON_GRABS[s["p2"]["move"]][0]+3))
+                       and (not combat.throw_response(s) or action=="break_throw" and
                             combat.connected_normal_throw(s["p1"]["move"],s["p2"]["move"],s["p2"]["id"]))
                        and not combat.impact_response(s)):
                     if hotkeys.poll() or user32.GetForegroundWindow() != hwnd:
@@ -701,12 +831,14 @@ def train_combat(profile, hotkeys, feed):
                     dealt,taken = book.record(rid,start,s,action,phase,move,events,route,sa3_input,throw_input)
                     if action != "walk" or dealt or taken:
                         extra = f" | {route.outcome} {route.peak} 段 {route.hit_damage} HP" if route else ""
+                        if route and route.recipe:
+                            extra += f" | {route.recipe} 追加 {max(0,route.hit_damage-route.opener_damage)} HP"
                         if route and route.branch == "drive":
                             extra += " | 確認綠衝取消" if route.rush_started else " | 綠衝路線未確認取消"
                         if sa3_input:
                             extra += " | SA3 已發動" if combat.sa3_started(events) else " | SA3 已輸入，未確認發動"
                         if action in combat.THROW_ACTIONS or action=="rush_throw":
-                            extra += " | " + combat.throw_result(events,throw_input)
+                            extra += " | " + combat.throw_result(events,throw_input,s["p2"]["id"])
                         elif action in ("jump_grab","break_throw"):
                             extra += " | " + combat.throw_defense_result(action,events,start["p2"]["id"])
                         print(f"對手 {combat.fighter_label(s['p2']['id'])} 招式 {move} | {phase} {action} | 打出 {dealt} HP，吃傷 {taken} HP{extra}", flush=True)
@@ -722,6 +854,98 @@ def train_combat(profile, hotkeys, feed):
         book.db.close()
 
 
+def combo_drill(profile,hotkeys,feed,seconds):
+    """Run confirmed ground starters against the training dummy for a bounded session."""
+    keys=Keyboard(MODERN_KEYS | profile["keys"])
+    book=combat.Notebook(ROOT / "mai_training.sqlite3")
+    deadline=time.monotonic()+seconds
+    route=None
+    last_frame=None
+    attempts=0
+    endings={}
+    def practice_ending(s,context,candidates):
+        groups={}
+        for recipe in candidates:
+            if recipe.startswith(("drc_","double_drc_","fan_pc_","od_bee_")):
+                ender="no_sa" if recipe.endswith("no_sa") else recipe.rsplit("_",1)[-1]
+                groups.setdefault(ender,[]).append(recipe)
+        if not groups:
+            return book.pick_recipe(s,context,candidates,practice=True)
+        order=("ca","sa3","no_sa","sa2","sa1")
+        ender=min((e for e in order if e in groups),key=lambda e:endings.get(e,0))
+        endings[ender]=endings.get(ender,0)+1
+        return book.pick_recipe(s,context,groups[ender],practice=True)
+    # Keep this timed training session awake without changing the Windows power plan.
+    kernel.SetThreadExecutionState(0x80000001)
+    try:
+        while time.monotonic()<deadline and not hotkeys.poll():
+            hwnd=game_window()
+            if not hwnd:
+                keys.set()
+                if book.round_id:
+                    book.pause()
+                route=None
+                time.sleep(.25)
+                continue
+            try:
+                s=feed.snapshot()
+            except FeedUnavailable:
+                keys.set()
+                if book.round_id:
+                    book.pause()
+                route=None
+                time.sleep(.25)
+                continue
+            if s["mode"]!=2:
+                break
+            if s["frame"]==last_frame:
+                time.sleep(.002)
+                continue
+            last_frame=s["frame"]
+            book.observe(s)
+            a,b=s["p1"],s["p2"]
+            if route is not None and rid!=book.round_id and b["life"]>0:
+                keys.set()
+                route=None
+            if route is None:
+                if (not book.round_id or not (0<a["move"]<20 or a["move"] in (511,512,516))
+                        or not 0<b["move"]<20 or a["combo"] or b.get("hitstun",0)):
+                    keys.set()
+                    continue
+                if combat.gap(s)>1.0:
+                    keys.set((combat.forward(s),))
+                    continue
+                action=("heavy","medium","intercept")[(attempts//4)%3]
+                route=combat.AssistRoute(action,s,"combo_drill",recipe_picker=practice_ending)
+                rid,start,events=book.round_id,s,[]
+            detail={"gap":round(combat.gap(s),3),"target_y":b["y"],"target_stun":b.get("hitstun",0),
+                    "mai_frame":a["move_frame"],"target_frame":b["move_frame"],"keys":sorted(keys.held)}
+            events.append([s["frame"],a["move"],b["move"],a["drive"],a["sa"],a["life"],b["life"],
+                           a["blocks"],b["blocks"],a["combo"],a.get("flames"),detail])
+            controls=route.step(s)
+            if controls is None:
+                keys.set()
+                if route.pressed is not None:
+                    book.record(rid,start,s,action,"combo_drill",start["p2"]["move"],events,route)
+                    attempts+=1
+                    print(f"#{attempts} {action} {route.recipe or route.branch} {route.peak} hits {route.hit_damage} HP",flush=True)
+                route=None
+            elif game_window()==hwnd:
+                keys.set(controls)
+            else:
+                keys.set()
+                route=None
+    finally:
+        kernel.SetThreadExecutionState(0x80000000)
+        keys.set()
+        book.pause()
+        if attempts:
+            for group,(hp,hits,eid,_,action,_) in combat.combo_bests(book.db,round_id=rid).items():
+                print(f"{group} {hp} HP / {hits} hits / {action} / #{eid}",flush=True)
+        book.db.close()
+        print(f"訓練場實測結束，完整嘗試 {attempts} 次。",flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="SF6 現代舞離線訓練")
     parser.add_argument("mode", choices=["setup", "train", "stats"], nargs="?", default="train")
@@ -729,10 +953,13 @@ def main():
     parser.add_argument("--screen", action="store_true", help="使用畫面辨識模式")
     parser.add_argument("--game-dir", type=Path, default=GAME_DIR, help="SF6 安裝資料夾")
     parser.add_argument("--seat", type=int, choices=(1,2), default=1, help="離線對戰中舞的玩家席位")
+    parser.add_argument("--combo-drill",type=int,metavar="SECONDS",help="在訓練場對木樁限時實測連段")
     parser.add_argument("--fighter", type=int, help="統計篩選對手角色 ID")
     parser.add_argument("--move", type=int, help="統計篩選對手動作 ID")
     args = parser.parse_args()
     mode = args.mode
+    if args.combo_drill is not None and (args.combo_drill<=0 or mode!="train" or args.screen or args.custom_keys):
+        parser.error("--combo-drill 需要正整數秒數和預設逐招訓練模式")
     if mode == "stats":
         combat.report(ROOT / "mai_training.sqlite3", args.fighter, args.move)
         return
@@ -742,7 +969,11 @@ def main():
     if mode == "train" and not args.screen and not args.custom_keys:
         profile = read(PROFILE) if PROFILE.exists() else {"keys": MODERN_KEYS}
         print(f"鍵盤操作 P{args.seat} 現代舞，P{3-args.seat} 為對手。", flush=True)
-        train_combat(profile, hotkeys, MemoryFeed(args.game_dir,args.seat))
+        feed=MemoryFeed(args.game_dir,args.seat)
+        if args.combo_drill is not None:
+            combo_drill(profile,hotkeys,feed,args.combo_drill)
+        else:
+            train_combat(profile, hotkeys, feed)
         return
     with mss.mss() as camera:
         if mode == "setup" or args.custom_keys or not PROFILE.exists():
